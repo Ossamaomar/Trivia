@@ -1,0 +1,152 @@
+name: Deploy to Production
+
+# Manual trigger only — you click "Run workflow" in GitHub Actions UI
+on:
+  workflow_dispatch:
+    inputs:
+      skip_backup:
+        description: 'Skip database backup (not recommended)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
+  ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+
+jobs:
+  # ---- Job 1: Backup Production Database ----
+  backup-database:
+    name: Backup Production Database
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.skip_backup != 'true' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install MongoDB Database Tools
+        run: |
+          wget -qO- https://www.mongodb.org/static/pgp/server-7.0.asc | sudo tee /etc/apt/trusted.gpg.d/server-7.0.asc
+          echo "deb [ arch=amd64,arm64 ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-7.0.list
+          sudo apt-get update
+          sudo apt-get install -y mongodb-database-tools
+
+      - name: Run MongoDB backup
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI_PRODUCTION }}
+        run: |
+          TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+          BACKUP_NAME="trivia_prod_backup_${TIMESTAMP}"
+
+          echo "🗄️ Starting backup of production database..."
+          mongodump --uri="$MONGODB_URI" --archive="${BACKUP_NAME}.gz" --gzip
+
+          echo "✅ Backup completed: ${BACKUP_NAME}.gz"
+          echo "BACKUP_NAME=${BACKUP_NAME}" >> $GITHUB_ENV
+
+      - name: Upload backup as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BACKUP_NAME }}
+          path: "*.gz"
+          retention-days: 30
+
+  # ---- Job 2: Build and Deploy ----
+  build-and-deploy:
+    name: Build & Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [backup-database]
+    # Run even if backup was skipped (skipped jobs count as success)
+    if: ${{ always() && (needs.backup-database.result == 'success' || needs.backup-database.result == 'skipped') }}
+
+    steps:
+      # ---- Checkout ----
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ---- AWS Credentials ----
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      # ---- ECR Login ----
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ---- Build & Push Frontend ----
+      - name: Build and push frontend image
+        working-directory: ./frontend
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:frontend-production .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:frontend-production
+
+      # ---- Build & Push Backend ----
+      - name: Build and push backend image
+        working-directory: ./backend
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:backend-production .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:backend-production
+
+      # ---- Copy compose files to EC2 ----
+      - name: Copy deployment files to Production EC2
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.PRODUCTION_EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          source: "docker-compose.yml,docker-compose.prod.yml,nginx/nginx.conf"
+          target: "~/trivia-app"
+
+      # ---- Deploy to Production EC2 ----
+      - name: Deploy to Production EC2
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.PRODUCTION_EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          script: |
+            # Login to ECR
+            aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | \
+              docker login --username AWS --password-stdin ${{ env.ECR_REGISTRY }}
+
+            # Navigate to app directory
+            cd ~/trivia-app
+
+            # Pull latest images
+            docker pull ${{ env.ECR_REGISTRY }}/${{ secrets.ECR_REPOSITORY }}:frontend-production
+            docker pull ${{ env.ECR_REGISTRY }}/${{ secrets.ECR_REPOSITORY }}:backend-production
+
+            # Set environment variables for docker compose
+            export ECR_REGISTRY=${{ env.ECR_REGISTRY }}
+            export ECR_REPOSITORY=${{ secrets.ECR_REPOSITORY }}
+            export MONGODB_URI_PRODUCTION=${{ secrets.MONGODB_URI_PRODUCTION }}
+            export CORS_ORIGINS_PRODUCTION=${{ secrets.CORS_ORIGINS_PRODUCTION }}
+
+            # Stop and restart with new images
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml down
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+            # Clean up old images to save disk space
+            docker image prune -f
+
+      # ---- Verify Deployment ----
+      - name: Verify production deployment
+        run: |
+          echo "Waiting 15 seconds for containers to start..."
+          sleep 15
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://${{ secrets.PRODUCTION_EC2_HOST }}/health || echo "000")
+          if [ "$HTTP_STATUS" = "200" ]; then
+            echo "✅ Production deployment successful! Health check returned 200."
+          else
+            echo "⚠️ Health check returned HTTP $HTTP_STATUS. The deployment may still be starting up."
+            echo "Please check manually: http://${{ secrets.PRODUCTION_EC2_HOST }}"
+          fi

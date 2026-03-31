@@ -1,0 +1,31 @@
+# Docker Compose - Base Configuration
+# Used as the base for both staging and production
+
+services:
+  # Nginx reverse proxy - serves frontend + proxies API
+  nginx:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Express API backend
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - MONGODB_URI=${MONGODB_URI}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost}
+    expose:
+      - "3000"
+    restart: unless-stopped

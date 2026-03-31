@@ -1,0 +1,19 @@
+# Docker Compose - Staging Overrides
+# Usage: docker compose -f docker-compose.yml -f docker-compose.staging.yml up -d
+
+services:
+  nginx:
+    image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:frontend-staging
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+
+  backend:
+    image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:backend-staging
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      - NODE_ENV=production
+      - MONGODB_URI=${MONGODB_URI_STAGING}
+      - CORS_ORIGINS=${CORS_ORIGINS_STAGING:-*}

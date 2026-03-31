@@ -1,0 +1,19 @@
+# Docker Compose - Production Overrides
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+services:
+  nginx:
+    image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:frontend-production
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+
+  backend:
+    image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:backend-production
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      - NODE_ENV=production
+      - MONGODB_URI=${MONGODB_URI_PRODUCTION}
+      - CORS_ORIGINS=${CORS_ORIGINS_PRODUCTION}
